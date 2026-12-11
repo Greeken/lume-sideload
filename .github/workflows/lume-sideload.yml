@@ -1,0 +1,307 @@
+# Lume — official "Sideload" build (SIDE_LOAD → every Pro feature unlocked by upstream design)
+#
+# Lives in your own PUBLIC repository at: .github/workflows/lume-sideload.yml
+# The repository needs nothing else: the workflow pulls the source from bilipp/Lume.
+#
+# • Every day it checks bilipp/Lume for a new release tag (vX.Y.Z). When one appears, it builds
+#   the unsigned iOS IPA on a free GitHub macOS runner and publishes it as the "Latest" release.
+# • Stable download link (always the newest build):
+#     https://github.com/<you>/<repo>/releases/latest/download/Lume-Sideload.ipa
+# • Manual run: Actions → "Lume Sideload IPA" → Run workflow (pick a tag, or "latest").
+# • The IPA is unsigned; siboot signs it on the iPhone with your own Apple Account.
+# • Personalisation (no source change): name "Lume Personal", bundle ID io.github.<owner>.lumepersonal
+#   (override with the repository variable LUME_BUNDLE_ID). siboot appends your team ID when signing,
+#   so the installed ID is <bundle ID>.<TEAMID> — distinct from the App Store "com.bilipp.lume".
+# • Optional repository variable APPLE_TEAM_ID (10 characters, not a secret): points the widgets'
+#   App Group at the group siboot creates (group.<bundle ID>.<TEAMID>), so widgets get data.
+# • No secrets are used: nothing is injected into the public IPA.
+
+name: Lume Sideload IPA
+
+on:
+  schedule:
+    - cron: "17 5 * * *"          # daily, 05:17 UTC
+  workflow_dispatch:
+    inputs:
+      lume_ref:
+        description: 'Lume tag to build (e.g. v3.5.2) or "latest"'
+        default: "latest"
+        required: true
+      force:
+        description: "Rebuild even if this version was already published"
+        type: boolean
+        default: false
+      deps_latest:
+        description: "Use the newest LumeEngine/LumeRecorder/LumeCloud instead of the ones matching the tag date"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lume-sideload
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/bilipp
+
+jobs:
+  check:
+    name: Check for a new Lume version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      build: ${{ steps.resolve.outputs.build }}
+      bundle_id: ${{ steps.ident.outputs.bundle_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan this public repository for credentials
+        run: |
+          set -euo pipefail
+          PATTERN='(ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|xox[abpr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|(password|passwd|secret|token|api[_-]?key)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9/+_.-]{12,}'
+          if grep -rInEi --exclude-dir=.git "$PATTERN" . ; then
+            echo "::error::Possible credential committed to this public repository — remove it and rotate it."; exit 1
+          fi
+          FOUND=$(find . -path ./.git -prune -o -type f \( -name '.env' -o -name '*.p12' -o -name '*.mobileprovision' -o -name '*.mobiledevicepairing' -o -name '*pairing*.plist' -o -name '*.pem' -o -name '*.key' \) -print)
+          [ -z "$FOUND" ] || { echo "::error::Sensitive files in the repository: $FOUND"; exit 1; }
+          echo "No credentials found."
+
+      - name: Bundle identifier
+        id: ident
+        env:
+          OVERRIDE: ${{ vars.LUME_BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${OVERRIDE:-}" ]; then ID="$OVERRIDE"; else
+            OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' '-')
+            ID="io.github.${OWNER}.lumepersonal"
+          fi
+          echo "$ID" | grep -qE '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$' || { echo "::error::Invalid bundle ID $ID"; exit 1; }
+          [ "$ID" != "com.bilipp.lume" ] || { echo "::error::Must differ from the App Store bundle ID"; exit 1; }
+          echo "bundle_id=$ID" >> "$GITHUB_OUTPUT"
+          echo "Bundle ID: $ID"
+
+      - name: Resolve tag and whether it needs building
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.lume_ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          REF="${INPUT_REF:-latest}"
+          if [ "$REF" = "latest" ]; then
+            TAG=$(git ls-remote --tags --refs "$UPSTREAM/Lume.git" \
+                  | awk '{print $2}' | sed 's#refs/tags/##' \
+                  | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          else
+            TAG="$REF"
+            git ls-remote --exit-code --tags "$UPSTREAM/Lume.git" "refs/tags/$TAG" >/dev/null \
+              || { echo "::error::Tag $TAG not found in bilipp/Lume"; exit 1; }
+          fi
+          [ -n "$TAG" ] || { echo "::error::No release tag found upstream"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "${FORCE:-false}" != "true" ] && gh release view "lume-$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Lume $TAG already published — nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Will build Lume $TAG"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Keep the daily schedule alive
+        # GitHub pauses scheduled workflows after 60 days without commits; a tiny commit every ~45 days prevents it.
+        run: |
+          set -euo pipefail
+          LAST=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - LAST )) -gt $(( 45 * 86400 )) ]; then
+            date -u +%FT%TZ > .keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .keepalive
+            git commit -m "keepalive"
+            git push
+          fi
+
+  build:
+    name: Build Lume ${{ needs.check.outputs.tag }} (Sideload)
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      WS: ${{ github.workspace }}
+      BUNDLE_ID: ${{ needs.check.outputs.bundle_id }}
+      APP_NAME: Lume Personal
+      TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+    steps:
+      - name: Checkout bilipp/Lume at ${{ needs.check.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: bilipp/Lume
+          ref: ${{ needs.check.outputs.tag }}
+          path: Lume
+
+      - name: Clone LumeEngine, LumeRecorder, LumeCloud (matching the tag date)
+        env:
+          DEPS_LATEST: ${{ inputs.deps_latest }}
+        run: |
+          set -euo pipefail
+          LUME_DATE=$(git -C "$WS/Lume" log -1 --format=%cI)
+          echo "Lume $TAG commit date: $LUME_DATE"
+          {
+            echo "| Repository | Commit |"
+            echo "|---|---|"
+            echo "| bilipp/Lume ($TAG) | $(git -C "$WS/Lume" rev-parse --short HEAD) |"
+          } > "$RUNNER_TEMP/sources.md"
+          for r in LumeEngine LumeRecorder LumeCloud; do
+            git clone --quiet --filter=blob:none --no-checkout "$UPSTREAM/$r.git" "$WS/$r"
+            if [ "${DEPS_LATEST:-false}" = "true" ]; then
+              SHA=$(git -C "$WS/$r" rev-parse origin/HEAD)
+            else
+              SHA=$(git -C "$WS/$r" rev-list -1 --before="$LUME_DATE" origin/HEAD)
+              [ -n "$SHA" ] || SHA=$(git -C "$WS/$r" rev-parse origin/HEAD)
+            fi
+            git -C "$WS/$r" checkout --quiet "$SHA"
+            echo "$r @ $SHA"
+            echo "| bilipp/$r | $(git -C "$WS/$r" rev-parse --short HEAD) |" >> "$RUNNER_TEMP/sources.md"
+          done
+
+      - name: Select Xcode (newest stable 26.x, at least 26.4)
+        run: |
+          set -euo pipefail
+          XC=$(ls -d /Applications/Xcode_26*.app | grep -viE 'beta|_rc' | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          VER=$(xcodebuild -version | awk 'NR==1{print $2}')
+          [ "$(printf '%s\n' 26.4 "$VER" | sort -V | head -1)" = "26.4" ] \
+            || { echo "::error::Lume needs Xcode 26.4+, runner has $VER"; exit 1; }
+
+      - name: No secrets in the build; optional widget App Group
+        run: |
+          set -euo pipefail
+          rm -f "$WS/Lume/.env"          # inject-env.sh then injects nothing into the public IPA
+          if [ -n "${TEAM_ID:-}" ]; then
+            echo "$TEAM_ID" | grep -qE '^[A-Z0-9]{10}$' || { echo "::error::APPLE_TEAM_ID must be 10 uppercase letters/digits"; exit 1; }
+            F="$WS/Lume/LumeShared/WidgetDataStore.swift"
+            grep -q '"group.com.bilipp.lume"' "$F" || { echo "::error::App Group constant not found"; exit 1; }
+            sed -i '' "s/\"group.com.bilipp.lume\"/\"group.${BUNDLE_ID}.${TEAM_ID}\"/" "$F"
+            grep -n 'appGroupID =' "$F"
+          else
+            echo "APPLE_TEAM_ID not set: widgets stay empty (the app itself is unaffected)."
+          fi
+
+      - name: Confirm the Sideload configuration sets SIDE_LOAD
+        run: |
+          set -euo pipefail
+          cd "$WS/Lume"
+          xcodebuild -project Lume.xcodeproj -scheme Lume -configuration Sideload \
+            -destination 'generic/platform=iOS' -showBuildSettings \
+            -skipPackagePluginValidation -skipMacroValidation 2>/dev/null > "$RUNNER_TEMP/settings.txt" || true
+          grep -E ' SWIFT_ACTIVE_COMPILATION_CONDITIONS = ' "$RUNNER_TEMP/settings.txt" | head -1
+          grep -qE 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = .*\bSIDE_LOAD\b' "$RUNNER_TEMP/settings.txt" \
+            || { echo "::error::SIDE_LOAD missing from the Sideload configuration"; exit 1; }
+
+      - name: Resolve Swift packages
+        run: |
+          cd "$WS/Lume"
+          xcodebuild -resolvePackageDependencies -project Lume.xcodeproj -scheme Lume \
+            -skipPackagePluginValidation -skipMacroValidation
+
+      - name: Archive (Sideload, iOS device, unsigned)
+        run: |
+          set -uo pipefail
+          cd "$WS/Lume"
+          xcodebuild archive \
+            -project Lume.xcodeproj -scheme Lume -configuration Sideload \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Lume.xcarchive" \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" \
+            > "$RUNNER_TEMP/build.log" 2>&1
+          STATUS=$?
+          grep -E '(error|fatal):' "$RUNNER_TEMP/build.log" | head -40 || true
+          tail -5 "$RUNNER_TEMP/build.log"
+          exit $STATUS
+
+      - name: Package and verify the IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/Lume.xcarchive/Products/Applications/Lume.app"
+          test -d "$APP" || { echo "::error::Lume.app missing from the archive"; exit 1; }
+          P="$APP/Info.plist"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$P")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$P")
+          MIN=$(/usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' "$P")
+          PLAT=$(/usr/libexec/PlistBuddy -c 'Print DTPlatformName' "$P")
+          ARCHS=$(lipo -archs "$APP/Lume")
+          EXTS=$(ls "$APP/PlugIns" 2>/dev/null | tr '\n' ' ')
+          [ "$PLAT" = "iphoneos" ] || { echo "::error::not an iOS device build ($PLAT)"; exit 1; }
+          echo "$ARCHS" | grep -qw arm64 || { echo "::error::no arm64 slice"; exit 1; }
+          [ "v$VERSION" = "$TAG" ] || echo "::warning::App version $VERSION differs from tag $TAG"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          OUT="$RUNNER_TEMP/ipa/Payload/Lume.app"
+          # Name and identifiers (unsigned bundle, so plain plist edits; siboot signs afterwards).
+          plutil -replace CFBundleDisplayName -string "$APP_NAME" "$OUT/Info.plist"
+          plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$OUT/Info.plist"
+          for EXT in "$OUT"/PlugIns/*.appex; do
+            [ -d "$EXT" ] || continue
+            OLD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$EXT/Info.plist")
+            NEW="$BUNDLE_ID${OLD#com.bilipp.lume}"
+            plutil -replace CFBundleIdentifier -string "$NEW" "$EXT/Info.plist"
+            echo "Extension $OLD -> $NEW"
+          done
+          # No API keys may end up in the public IPA.
+          for k in TMDB_ACCESS_TOKEN MDBLIST_API_KEY INTRO_DB_API_KEY OPENSUBTITLES_API_KEY TRAKT_CLIENT_ID \
+                   TRAKT_CLIENT_SECRET SIMKL_CLIENT_ID SIMKL_CLIENT_SECRET MDBLIST_CLIENT_ID; do
+            if /usr/libexec/PlistBuddy -c "Print :$k" "$OUT/Info.plist" >/dev/null 2>&1; then
+              echo "::error::$k found in the IPA's Info.plist"; exit 1
+            fi
+          done
+          (cd "$RUNNER_TEMP/ipa" && zip -qry Lume-Sideload.ipa Payload)
+          IPA="$RUNNER_TEMP/ipa/Lume-Sideload.ipa"
+          SHA=$(shasum -a 256 "$IPA" | awk '{print $1}')
+          (cd "$RUNNER_TEMP/ipa" && shasum -a 256 Lume-Sideload.ipa > Lume-Sideload.ipa.sha256)
+          SIZE=$(du -h "$IPA" | awk '{print $1}')
+          {
+            echo "Unofficial **Sideload** build of [Lume](https://github.com/bilipp/Lume) $TAG, compiled unmodified from the upstream source with the upstream \`Sideload\` configuration (\`SIDE_LOAD\`: all Pro features unlocked, no StoreKit)."
+            echo
+            GROUP_PATCHED=no; [ -z "${TEAM_ID:-}" ] || GROUP_PATCHED=yes
+            echo "- **$APP_NAME** · bundle ID \`$BUNDLE_ID\` (siboot adds your team ID) · widget App Group patched: $GROUP_PATCHED"
+            echo "- Version $VERSION ($BUILD) · iOS $MIN+ · $ARCHS · unsigned (sign it on-device with your own Apple Account)"
+            echo "- Extensions: ${EXTS:-none} · Size $SIZE"
+            echo "- SHA-256: \`$SHA\`"
+            echo
+            echo "Source (AGPL-3.0):"
+            echo
+            cat "$RUNNER_TEMP/sources.md"
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          echo "SUMFILE=$RUNNER_TEMP/ipa/Lume-Sideload.ipa.sha256" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+
+      - name: Publish release (marked Latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REL="lume-$TAG"
+          gh release delete "$REL" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$REL" "$IPA" "$SUMFILE" --repo "$GITHUB_REPOSITORY" \
+            --title "Lume $VERSION ($BUILD) — Sideload" \
+            --notes-file "$RUNNER_TEMP/notes.md" --latest
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ needs.check.outputs.tag }}
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
