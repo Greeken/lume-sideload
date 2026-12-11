@@ -219,6 +219,7 @@ jobs:
           set -euo pipefail
           F=$(find "$WS/spm/checkouts" -path '*AetherEngine/Sources/AetherEngine/Diagnostics/PerFrameBenchmark.swift' | head -1)
           [ -n "$F" ] || { echo "PerFrameBenchmark.swift not found; nothing to patch"; exit 0; }
+          chmod u+w "$F"   # SwiftPM leaves checkouts read-only
           python3 - "$F" <<'PY'
           import sys
           p = sys.argv[1]
