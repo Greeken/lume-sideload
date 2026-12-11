@@ -170,15 +170,22 @@ jobs:
             echo "| bilipp/$r | $(git -C "$WS/$r" rev-parse --short HEAD) |" >> "$RUNNER_TEMP/sources.md"
           done
 
-      - name: Select Xcode (newest stable 26.x, at least 26.4)
+      - name: Select Xcode (27 preferred, as AetherEngine requires; else newest 26.x >= 26.4)
         run: |
           set -euo pipefail
-          XC=$(ls -d /Applications/Xcode_26*.app | grep -viE 'beta|_rc' | sort -V | tail -1)
+          echo "Installed:"; ls -d /Applications/Xcode_*.app
+          pick() { ls -d $1 2>/dev/null | grep -viE "$2" | sort -V | tail -1 || true; }
+          XC=$(pick '/Applications/Xcode_27*.app' 'beta|_rc')
+          [ -n "$XC" ] || XC=$(pick '/Applications/Xcode_27*.app' '^$')
+          [ -n "$XC" ] || XC=$(pick '/Applications/Xcode_26*.app' 'beta|_rc')
+          [ -n "$XC" ] || { echo "::error::No Xcode 26/27 found"; exit 1; }
           sudo xcode-select -s "$XC"
           xcodebuild -version
           VER=$(xcodebuild -version | awk 'NR==1{print $2}')
           [ "$(printf '%s\n' 26.4 "$VER" | sort -V | head -1)" = "26.4" ] \
             || { echo "::error::Lume needs Xcode 26.4+, runner has $VER"; exit 1; }
+          echo "XCODE_MAJOR=${VER%%.*}" >> "$GITHUB_ENV"
+          [ "${VER%%.*}" -ge 27 ] || echo "::warning::Xcode 27 not found; AetherEngine targets Xcode 27, using $VER with compatibility workarounds"
 
       - name: No secrets in the build; optional widget App Group
         run: |
@@ -211,7 +218,8 @@ jobs:
           xcodebuild -resolvePackageDependencies -project Lume.xcodeproj -scheme Lume \
             -clonedSourcePackagesDirPath "$WS/spm" -skipPackagePluginValidation -skipMacroValidation
 
-      - name: Work around a type-checker timeout in AetherEngine (behaviour unchanged)
+      - name: Work around a type-checker timeout in AetherEngine (Xcode 26 only, behaviour unchanged)
+        if: env.XCODE_MAJOR == '26'
         # PerFrameBenchmark.keyFramePacket's flatMap literal exceeds the Swift type-checker's
         # limits on the CI toolchain ("unable to type-check this expression in reasonable time").
         # Rewrite that one expression as an equivalent loop; skipped if upstream changes it.
