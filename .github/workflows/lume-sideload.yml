@@ -200,7 +200,7 @@ jobs:
           cd "$WS/Lume"
           xcodebuild -project Lume.xcodeproj -scheme Lume -configuration Sideload \
             -destination 'generic/platform=iOS' -showBuildSettings \
-            -skipPackagePluginValidation -skipMacroValidation 2>/dev/null > "$RUNNER_TEMP/settings.txt" || true
+            -clonedSourcePackagesDirPath "$WS/spm" -skipPackagePluginValidation -skipMacroValidation 2>/dev/null > "$RUNNER_TEMP/settings.txt" || true
           grep -E ' SWIFT_ACTIVE_COMPILATION_CONDITIONS = ' "$RUNNER_TEMP/settings.txt" | head -1
           grep -qE 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = .*\bSIDE_LOAD\b' "$RUNNER_TEMP/settings.txt" \
             || { echo "::error::SIDE_LOAD missing from the Sideload configuration"; exit 1; }
@@ -209,7 +209,44 @@ jobs:
         run: |
           cd "$WS/Lume"
           xcodebuild -resolvePackageDependencies -project Lume.xcodeproj -scheme Lume \
-            -skipPackagePluginValidation -skipMacroValidation
+            -clonedSourcePackagesDirPath "$WS/spm" -skipPackagePluginValidation -skipMacroValidation
+
+      - name: Work around a type-checker timeout in AetherEngine (behaviour unchanged)
+        # PerFrameBenchmark.keyFramePacket's flatMap literal exceeds the Swift type-checker's
+        # limits on the CI toolchain ("unable to type-check this expression in reasonable time").
+        # Rewrite that one expression as an equivalent loop; skipped if upstream changes it.
+        run: |
+          set -euo pipefail
+          F=$(find "$WS/spm/checkouts" -path '*AetherEngine/Sources/AetherEngine/Diagnostics/PerFrameBenchmark.swift' | head -1)
+          [ -n "$F" ] || { echo "PerFrameBenchmark.swift not found; nothing to patch"; exit 0; }
+          python3 - "$F" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          old = (
+              "        return nals.flatMap { nal in\n"
+              "            [UInt8(nal.count >> 24 & 0xFF), UInt8(nal.count >> 16 & 0xFF), UInt8(nal.count >> 8 & 0xFF),\n"
+              "             UInt8(nal.count & 0xFF)] + nal\n"
+              "        }\n"
+          )
+          new = (
+              "        var out: [UInt8] = []\n"
+              "        for nal in nals {\n"
+              "            let n: Int = nal.count\n"
+              "            out.append(UInt8((n >> 24) & 0xFF))\n"
+              "            out.append(UInt8((n >> 16) & 0xFF))\n"
+              "            out.append(UInt8((n >> 8) & 0xFF))\n"
+              "            out.append(UInt8(n & 0xFF))\n"
+              "            out.append(contentsOf: nal)\n"
+              "        }\n"
+              "        return out\n"
+          )
+          if old in s:
+              open(p, "w").write(s.replace(old, new))
+              print("Patched", p)
+          else:
+              print("Pattern not present (already fixed upstream?) - no change")
+          PY
 
       - name: Archive (Sideload, iOS device, unsigned)
         shell: bash {0}
@@ -220,6 +257,7 @@ jobs:
             -project Lume.xcodeproj -scheme Lume -configuration Sideload \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/Lume.xcarchive" \
+            -clonedSourcePackagesDirPath "$WS/spm" \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" \
@@ -228,9 +266,9 @@ jobs:
           echo "xcodebuild exit status: $STATUS"
           if [ "$STATUS" -ne 0 ]; then
             echo "::group::Errors (with context)"
-            grep -nE -B3 -A6 '(error|fatal error|Command [A-Za-z]+ failed|The following build commands failed)' "$RUNNER_TEMP/build.log" | head -300
+            grep -nE -A4 '(: error: |^error: |The following build commands failed)' "$RUNNER_TEMP/build.log" | cut -c1-600 | head -200
             echo "::endgroup::"
-            grep -E '^\S+:[0-9]+:[0-9]+: error: ' "$RUNNER_TEMP/build.log" | sort -u | head -20 | while IFS= read -r line; do echo "::error::$line"; done
+            grep -E ': error: ' "$RUNNER_TEMP/build.log" | sort -u | head -20 | while IFS= read -r line; do echo "::error::$line"; done
           fi
           tail -40 "$RUNNER_TEMP/build.log"
           exit $STATUS
